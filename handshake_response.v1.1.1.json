@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.internal/handshake_response.v1.1.1.json",
+  "title": "HandshakeResponseV1_1_1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "decision",
+    "bound_digest",
+    "idempotency",
+    "timestamp_utc"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.1.1"
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["ALLOW", "IDEMPOTENT_REPLAY", "FAIL_CLOSED"],
+      "description": "Tri-state outcome keeping retries clean without poisoning state."
+    },
+    "reason_code": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Machine-readable reason when decision is IDEMPOTENT_REPLAY or FAIL_CLOSED."
+    },
+    "bound_digest": {
+      "type": "object",
+      "required": ["leaf_hash", "nonce", "mandate", "epoch"],
+      "properties": {
+        "leaf_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Lowercase 64-char hex SHA-256 leaf hash bound to the handshake."
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32,64}$",
+          "description": "Lowercase hex single-use nonce (128-bit to 256-bit)."
+        },
+        "mandate": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Lowercase 64-char hex SHA-256 mandate digest governing the session."
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Strictly positive monotonic epoch integer."
+        }
+      },
+      "additionalProperties": false
+    },
+    "idempotency": {
+      "type": "object",
+      "required": ["idempotency_key", "is_replay"],
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "is_replay": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "decision": { "const": "IDEMPOTENT_REPLAY" } }
+      },
+      "then": {
+        "properties": {
+          "idempotency": {
+            "properties": { "is_replay": { "const": true } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "ALLOW" } }
+      },
+      "then": {
+        "properties": {
+          "idempotency": {
+            "properties": { "is_replay": { "const": false } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "FAIL_CLOSED" } }
+      },
+      "then": {
+        "required": ["reason_code"],
+        "properties": {
+          "reason_code": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "idempotency": {
+            "properties": { "is_replay": { "const": false } }
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}
