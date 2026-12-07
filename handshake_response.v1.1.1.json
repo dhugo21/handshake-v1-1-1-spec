@@ -80,7 +80,9 @@
         "properties": { "decision": { "const": "IDEMPOTENT_REPLAY" } }
       },
       "then": {
+        "required": ["reason_code"],
         "properties": {
+          "reason_code": { "type": "string", "minLength": 1, "maxLength": 64 },
           "idempotency": {
             "properties": { "is_replay": { "const": true } }
           }
