@@ -1,155 +1,168 @@
 import hashlib
+import hmac
 import json
-import re
-from datetime import datetime, timezone
-from enum import Enum
-from typing import Any, Dict
-
-HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
-NONCE_RE = re.compile(r"^[a-f0-9]{32,64}$")
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, Optional
 
 
-class Decision(str, Enum):
-    ALLOW = "ALLOW"
-    IDEMPOTENT_REPLAY = "IDEMPOTENT_REPLAY"
-    FAIL_CLOSED = "FAIL_CLOSED"
+def canonical_json_bytes(payload: Dict[str, Any]) -> bytes:
+    """Serializes a dictionary deterministically for HMAC signing/verification."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def compute_bound_digest(leaf_hash: str, nonce: str, mandate: str, epoch: int) -> str:
-    """Deterministically binds leaf_hash, nonce, mandate, and epoch into one digest."""
-    canonical = f"{leaf_hash}|{nonce}|{mandate}|{epoch}".encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
-def _fail_closed(
+def envelope_signing_bytes(
     *,
-    reason_code: str,
-    leaf_hash: Any = "",
-    nonce: Any = "",
-    mandate: Any = "",
-    epoch: Any = 0,
-    idempotency_key: Any = "",
-    now_iso: str,
+    sender_id: str,
+    attestation_expires_at_utc: str,
+    payload: Dict[str, Any],
+    envelope_version: str = "1.1.1",
+    transport_channel: str = "tls-channel",
+) -> bytes:
+    """Builds canonical bytes covering both outer envelope metadata and payload."""
+    return canonical_json_bytes(
+        {
+            "envelope_version": envelope_version,
+            "sender_id": sender_id,
+            "transport_channel": transport_channel,
+            "attestation_expires_at_utc": attestation_expires_at_utc,
+            "payload": payload,
+        }
+    )
+
+
+def _parse_utc_iso(ts: str) -> Optional[datetime]:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        normalized = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+        dt = datetime.fromisoformat(normalized)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def verify_hmac_attestation(
+    payload_bytes: bytes,
+    signature_hex: str,
+    secret_key: bytes,
+    attestation_expires_at_utc: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+) -> bool:
+    """Verifies transport/envelope HMAC-SHA256 attestation and optional expiry."""
+    if not isinstance(signature_hex, str) or not signature_hex:
+        return False
+
+    if attestation_expires_at_utc is not None:
+        exp_dt = _parse_utc_iso(attestation_expires_at_utc)
+        current_dt = now_utc or datetime.now(timezone.utc)
+        if current_dt.tzinfo is None:
+            current_dt = current_dt.replace(tzinfo=timezone.utc)
+        if exp_dt is None or current_dt >= exp_dt:
+            return False
+
+    expected = hmac.new(secret_key, payload_bytes, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_hex.lower())
+
+
+def wrap_handshake_response(
+    *,
+    handshake_response: Dict[str, Any],
+    attestation_valid: bool,
+    sender_id: str,
+    signature_hex: Optional[str] = None,
+    attestation_expires_at_utc: Optional[str] = None,
+    ttl_seconds: int = 300,
+    transport_channel: str = "tls-channel",
+    validator_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    secret_key: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    return {
-        "schema_version": "1.1.1",
-        "decision": Decision.FAIL_CLOSED.value,
-        "reason_code": reason_code if reason_code else "UNSPECIFIED_FAIL_CLOSED",
-        "bound_digest": {
-            "leaf_hash": leaf_hash if isinstance(leaf_hash, str) else "",
-            "nonce": nonce if isinstance(nonce, str) else "",
-            "mandate": mandate if isinstance(mandate, str) else "",
-            "epoch": epoch if isinstance(epoch, int) and not isinstance(epoch, bool) else 0,
-        },
-        "idempotency": {
-            "idempotency_key": idempotency_key if isinstance(idempotency_key, str) else "",
+    """Wraps a v1.1.1 handshake response with transport-level attestation metadata."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    expiry_iso = attestation_expires_at_utc or (
+        now_dt + timedelta(seconds=ttl_seconds)
+    ).isoformat().replace("+00:00", "Z")
+    clean_sender = sender_id or "unknown_sender"
+
+    payload = handshake_response.copy() if isinstance(handshake_response, dict) else {}
+
+    if validator_fn is not None:
+        payload = validator_fn(payload)
+
+    if not attestation_valid:
+        payload["schema_version"] = payload.get("schema_version", "1.1.1")
+        payload["decision"] = "FAIL_CLOSED"
+        payload["reason_code"] = "ATTESTATION_VERIFICATION_FAILED"
+        payload["timestamp_utc"] = payload.get("timestamp_utc", now_iso)
+        if not isinstance(payload.get("bound_digest"), dict):
+            payload["bound_digest"] = {
+                "leaf_hash": "0" * 64,
+                "nonce": "0" * 32,
+                "mandate": "0" * 64,
+                "epoch": 1,
+            }
+        idem = payload.get("idempotency")
+        payload["idempotency"] = {
+            **(idem if isinstance(idem, dict) else {"idempotency_key": "unverified_request_0000"}),
             "is_replay": False,
-        },
-        "timestamp_utc": now_iso,
-    }
-
-
-def build_handshake_response(
-    *,
-    leaf_hash: str,
-    nonce: str,
-    mandate: str,
-    epoch: int,
-    idempotency_key: str,
-    seen_keys: Dict[str, Dict[str, Any]],
-) -> Dict[str, Any]:
-    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-    # 1. Fail-closed on strict field type & format checks
-    if (
-        not isinstance(leaf_hash, str) or not HEX64_RE.match(leaf_hash)
-        or not isinstance(nonce, str) or not NONCE_RE.match(nonce)
-        or not isinstance(mandate, str) or not HEX64_RE.match(mandate)
-        or not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1
-        or not isinstance(idempotency_key, str) or not (16 <= len(idempotency_key) <= 128)
-    ):
-        return _fail_closed(
-            reason_code="INVALID_FIELD_TYPE_OR_FORMAT",
-            leaf_hash=leaf_hash,
-            nonce=nonce,
-            mandate=mandate,
-            epoch=epoch,
-            idempotency_key=idempotency_key,
-            now_iso=now_iso,
-        )
-
-    expected_digest = compute_bound_digest(leaf_hash, nonce, mandate, epoch)
-
-    # 2. Clean idempotent replay without poisoning state
-    if idempotency_key in seen_keys:
-        prior = seen_keys[idempotency_key]
-        if prior["bound_digest_hash"] != expected_digest:
-            return _fail_closed(
-                reason_code="IDEMPOTENCY_KEY_DIGEST_MISMATCH",
-                leaf_hash=leaf_hash,
-                nonce=nonce,
-                mandate=mandate,
-                epoch=epoch,
-                idempotency_key=idempotency_key,
-                now_iso=now_iso,
-            )
-
-        return {
-            "schema_version": "1.1.1",
-            "decision": Decision.IDEMPOTENT_REPLAY.value,
-            "reason_code": "CACHED_HANDSHAKE_REPLAY",
-            "bound_digest": prior["bound_digest"],
-            "idempotency": {
-                "idempotency_key": idempotency_key,
-                "is_replay": True,
-            },
-            "timestamp_utc": now_iso,
         }
 
-    # 3. Valid new handshake -> ALLOW & record state
-    bound_obj = {
-        "leaf_hash": leaf_hash,
-        "nonce": nonce,
-        "mandate": mandate,
-        "epoch": epoch,
-    }
-    seen_keys[idempotency_key] = {
-        "bound_digest": bound_obj,
-        "bound_digest_hash": expected_digest,
-    }
+    computed_sig = signature_hex
+    if secret_key is not None and computed_sig is None:
+        signing_bytes = envelope_signing_bytes(
+            sender_id=clean_sender,
+            attestation_expires_at_utc=expiry_iso,
+            payload=payload,
+            transport_channel=transport_channel,
+        )
+        computed_sig = hmac.new(secret_key, signing_bytes, hashlib.sha256).hexdigest()
 
     return {
-        "schema_version": "1.1.1",
-        "decision": Decision.ALLOW.value,
-        "reason_code": None,
-        "bound_digest": bound_obj,
-        "idempotency": {
-            "idempotency_key": idempotency_key,
-            "is_replay": False,
-        },
-        "timestamp_utc": now_iso,
+        "envelope_version": "1.1.1",
+        "attested": bool(attestation_valid),
+        "sender_id": clean_sender,
+        "transport_channel": transport_channel,
+        "wrapped_at_utc": now_iso,
+        "attestation_expires_at_utc": expiry_iso,
+        "signature": computed_sig,
+        "payload": payload,
     }
 
 
 if __name__ == "__main__":
-    store: Dict[str, Dict[str, Any]] = {}
-    sample_leaf = "a" * 64
-    sample_nonce = "b" * 32
-    sample_mandate = "c" * 64
-    key = "req_2026_12_04_handshake_001"
+    secret = b"demo_transport_secret_key_2026"
+    sample_payload = {
+        "schema_version": "1.1.1",
+        "decision": "ALLOW",
+        "reason_code": None,
+        "bound_digest": {
+            "leaf_hash": "a" * 64,
+            "nonce": "b" * 32,
+            "mandate": "c" * 64,
+            "epoch": 42,
+        },
+        "idempotency": {
+            "idempotency_key": "req_2026_12_05_handshake_001",
+            "is_replay": False,
+        },
+        "timestamp_utc": "2026-12-05T13:16:00Z",
+    }
 
-    print("TEST 1 (ALLOW):", json.dumps(build_handshake_response(
-        leaf_hash=sample_leaf, nonce=sample_nonce, mandate=sample_mandate,
-        epoch=42, idempotency_key=key, seen_keys=store,
-    ), indent=2))
+    sender = "handshake-sidecar-01"
+    exp = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    signing_bytes = envelope_signing_bytes(
+        sender_id=sender,
+        attestation_expires_at_utc=exp,
+        payload=sample_payload,
+    )
+    sig = hmac.new(secret, signing_bytes, hashlib.sha256).hexdigest()
 
-    print("TEST 2 (REPLAY):", json.dumps(build_handshake_response(
-        leaf_hash=sample_leaf, nonce=sample_nonce, mandate=sample_mandate,
-        epoch=42, idempotency_key=key, seen_keys=store,
-    ), indent=2))
-
-    print("TEST 3 (FAIL_CLOSED):", json.dumps(build_handshake_response(
-        leaf_hash=sample_leaf, nonce=sample_nonce, mandate=sample_mandate,
-        epoch=43, idempotency_key=key, seen_keys=store,
-    ), indent=2))
-  
+    ok = verify_hmac_attestation(signing_bytes, sig, secret, attestation_expires_at_utc=exp)
+    envelope = wrap_handshake_response(
+        handshake_response=sample_payload,
+        attestation_valid=ok,
+        sender_id=sender,
+        signature_hex=sig,
+        attestation_expires_at_utc=exp,
+    )
+    print(json.dumps(envelope, indent=2))
