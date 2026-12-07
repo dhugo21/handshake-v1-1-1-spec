@@ -10,6 +10,26 @@ def canonical_json_bytes(payload: Dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def envelope_signing_bytes(
+    *,
+    sender_id: str,
+    attestation_expires_at_utc: str,
+    payload: Dict[str, Any],
+    envelope_version: str = "1.1.1",
+    transport_channel: str = "tls-channel",
+) -> bytes:
+    """Builds canonical bytes covering both outer envelope metadata and payload."""
+    return canonical_json_bytes(
+        {
+            "envelope_version": envelope_version,
+            "sender_id": sender_id,
+            "transport_channel": transport_channel,
+            "attestation_expires_at_utc": attestation_expires_at_utc,
+            "payload": payload,
+        }
+    )
+
+
 def _parse_utc_iso(ts: str) -> Optional[datetime]:
     if not isinstance(ts, str) or not ts:
         return None
@@ -35,6 +55,8 @@ def verify_hmac_attestation(
     if attestation_expires_at_utc is not None:
         exp_dt = _parse_utc_iso(attestation_expires_at_utc)
         current_dt = now_utc or datetime.now(timezone.utc)
+        if current_dt.tzinfo is None:
+            current_dt = current_dt.replace(tzinfo=timezone.utc)
         if exp_dt is None or current_dt >= exp_dt:
             return False
 
@@ -52,6 +74,7 @@ def wrap_handshake_response(
     ttl_seconds: int = 300,
     transport_channel: str = "tls-channel",
     validator_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    secret_key: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """Wraps a v1.1.1 handshake response with transport-level attestation metadata."""
     now_dt = datetime.now(timezone.utc)
@@ -71,30 +94,37 @@ def wrap_handshake_response(
         payload["decision"] = "FAIL_CLOSED"
         payload["reason_code"] = "ATTESTATION_VERIFICATION_FAILED"
         payload["timestamp_utc"] = payload.get("timestamp_utc", now_iso)
+        if not isinstance(payload.get("bound_digest"), dict):
+            payload["bound_digest"] = {
+                "leaf_hash": "0" * 64,
+                "nonce": "0" * 32,
+                "mandate": "0" * 64,
+                "epoch": 1,
+            }
         idem = payload.get("idempotency")
         payload["idempotency"] = {
             **(idem if isinstance(idem, dict) else {"idempotency_key": "unverified_request_0000"}),
             "is_replay": False,
         }
-        return {
-            "envelope_version": "1.1.1",
-            "attested": False,
-            "sender_id": clean_sender,
-            "transport_channel": transport_channel,
-            "wrapped_at_utc": now_iso,
-            "attestation_expires_at_utc": expiry_iso,
-            "signature": signature_hex,
-            "payload": payload,
-        }
+
+    computed_sig = signature_hex
+    if secret_key is not None and computed_sig is None:
+        signing_bytes = envelope_signing_bytes(
+            sender_id=clean_sender,
+            attestation_expires_at_utc=expiry_iso,
+            payload=payload,
+            transport_channel=transport_channel,
+        )
+        computed_sig = hmac.new(secret_key, signing_bytes, hashlib.sha256).hexdigest()
 
     return {
         "envelope_version": "1.1.1",
-        "attested": True,
+        "attested": bool(attestation_valid),
         "sender_id": clean_sender,
         "transport_channel": transport_channel,
         "wrapped_at_utc": now_iso,
         "attestation_expires_at_utc": expiry_iso,
-        "signature": signature_hex,
+        "signature": computed_sig,
         "payload": payload,
     }
 
@@ -118,15 +148,20 @@ if __name__ == "__main__":
         "timestamp_utc": "2026-12-05T13:16:00Z",
     }
 
-    raw = canonical_json_bytes(sample_payload)
-    sig = hmac.new(secret, raw, hashlib.sha256).hexdigest()
+    sender = "handshake-sidecar-01"
     exp = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    signing_bytes = envelope_signing_bytes(
+        sender_id=sender,
+        attestation_expires_at_utc=exp,
+        payload=sample_payload,
+    )
+    sig = hmac.new(secret, signing_bytes, hashlib.sha256).hexdigest()
 
-    ok = verify_hmac_attestation(raw, sig, secret, attestation_expires_at_utc=exp)
+    ok = verify_hmac_attestation(signing_bytes, sig, secret, attestation_expires_at_utc=exp)
     envelope = wrap_handshake_response(
         handshake_response=sample_payload,
         attestation_valid=ok,
-        sender_id="handshake-sidecar-01",
+        sender_id=sender,
         signature_hex=sig,
         attestation_expires_at_utc=exp,
     )
