@@ -1,8 +1,12 @@
 import hashlib
 import hmac
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
+
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_HEX_NONCE_RE = re.compile(r"^[a-f0-9]{32,64}$")
 
 
 def canonical_json_bytes(payload: Dict[str, Any]) -> bytes:
@@ -27,6 +31,29 @@ def envelope_signing_bytes(
             "attestation_expires_at_utc": attestation_expires_at_utc,
             "payload": payload,
         }
+    )
+
+
+def _is_valid_bound_digest(bd: Any) -> bool:
+    if not isinstance(bd, dict):
+        return False
+    expected_keys = {"leaf_hash", "nonce", "mandate", "epoch"}
+    if set(bd.keys()) != expected_keys:
+        return False
+    leaf_hash = bd.get("leaf_hash")
+    nonce = bd.get("nonce")
+    mandate = bd.get("mandate")
+    epoch = bd.get("epoch")
+    return (
+        isinstance(leaf_hash, str)
+        and bool(_HEX64_RE.match(leaf_hash))
+        and isinstance(nonce, str)
+        and bool(_HEX_NONCE_RE.match(nonce))
+        and isinstance(mandate, str)
+        and bool(_HEX64_RE.match(mandate))
+        and isinstance(epoch, int)
+        and not isinstance(epoch, bool)
+        and 1 <= epoch <= 9007199254740991
     )
 
 
@@ -94,7 +121,7 @@ def wrap_handshake_response(
         payload["decision"] = "FAIL_CLOSED"
         payload["reason_code"] = "ATTESTATION_VERIFICATION_FAILED"
         payload["timestamp_utc"] = payload.get("timestamp_utc", now_iso)
-        if not isinstance(payload.get("bound_digest"), dict):
+        if not _is_valid_bound_digest(payload.get("bound_digest")):
             payload["bound_digest"] = {
                 "leaf_hash": "0" * 64,
                 "nonce": "0" * 32,
