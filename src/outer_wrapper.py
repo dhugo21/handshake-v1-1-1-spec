@@ -129,8 +129,11 @@ def wrap_handshake_response(
                 "epoch": 1,
             }
         idem = payload.get("idempotency")
+        idem_key = idem.get("idempotency_key") if isinstance(idem, dict) else None
+        if not isinstance(idem_key, str) or not (16 <= len(idem_key) <= 128):
+            idem_key = "unverified_request_0000"
         payload["idempotency"] = {
-            **(idem if isinstance(idem, dict) else {"idempotency_key": "unverified_request_0000"}),
+            "idempotency_key": idem_key,
             "is_replay": False,
         }
 
